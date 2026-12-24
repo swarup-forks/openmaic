@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "Fichier endommagé ou protégé",
           "description": "Fichier endommagé ou protégé. Importez une autre copie"
+        },
+        "content_blocked": {
+          "label": "Non approuvé",
+          "description": "Ce fichier n’a pas passé la vérification du contenu et ne peut pas être utilisé"
         }
       },
       "status": {

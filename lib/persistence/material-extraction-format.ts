@@ -26,6 +26,12 @@ export function extractionFinished(record: Pick<OwnerMaterialRecord, 'extraction
   return libraryExtractionStatus(record.extraction?.status) === 'done';
 }
 
+/** Whether the host's review refused the material (`reviewMaterial`). */
+export function contentBlocked(record: Pick<OwnerMaterialRecord, 'extraction'>): boolean {
+  const { extraction } = record;
+  return extraction?.status === 'failed' && extraction.reasonCode === 'content_blocked';
+}
+
 /** What the older format's own error codes mean in terms of the reasons shown today. */
 const CLASSIC_ERROR_REASONS: Record<string, MaterialExtractionReasonCode | undefined> = {
   EXTRACTION_FAILED: undefined,

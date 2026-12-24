@@ -18,7 +18,8 @@ vi.mock('@/lib/hooks/use-i18n', () => ({
   useI18n: () => ({
     locale: 'en-US',
     t: (key: string, values?: Record<string, unknown>) =>
-      values ? `${key}${JSON.stringify(values)}` : key,
+      // No error code has a sentence here.
+      key.startsWith('errors.') ? '' : values ? `${key}${JSON.stringify(values)}` : key,
   }),
 }));
 
@@ -57,6 +58,7 @@ import {
   fetchMaterialLibraryFolders,
   formatMaterialBytes,
 } from '@/lib/workbench/material-library-client';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 
 const LIMITS = {
   documentMaxBytes: 50 * 1024 * 1024,
@@ -828,6 +830,18 @@ describe('uploading from the page', () => {
     await page.click('kb-upload-1-dismiss');
     expect(page.query('kb-upload-1')).toBeNull();
     expect(page.query('kb-upload-2')).not.toBeNull();
+    await page.dispose();
+  });
+
+  it('says that an upload the host refused has failed, not what the host wrote', async () => {
+    uploadMaterial = () =>
+      Promise.reject(new UploadRefusedError(429, 'PLAN_LIMIT', 'the words of the host'));
+    const page = await openPage();
+    await chooseFiles(page, [file('plan.pdf')]);
+    await settle(60);
+    const row = page.query('kb-upload-1')?.textContent ?? '';
+    expect(row).toContain('workbench.material.uploadFailedShort');
+    expect(row).not.toContain('the words of the host');
     await page.dispose();
   });
 

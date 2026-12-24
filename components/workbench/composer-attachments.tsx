@@ -88,6 +88,8 @@ type CardState =
       readonly reason: string;
       readonly brief: string;
       readonly retryable: boolean;
+      /** What the card says; that the upload failed when it is left out. */
+      readonly label?: string;
     }
   | { readonly kind: 'parsing'; readonly media: boolean }
   | { readonly kind: 'parse-failed'; readonly reason: string }
@@ -114,6 +116,17 @@ function cardState(
   if (status === 'pending' || status === 'running') {
     return { kind: 'parsing', media: isMediaMime(entry.mime) };
   }
+  if (status === 'failed' && state?.reasonCode === 'content_blocked') {
+    const reason = 'workspace.knowledgeBase.failure.content_blocked';
+    const label = t(`${reason}.label`);
+    return {
+      kind: 'failed',
+      reason: t(`${reason}.description`),
+      brief: label,
+      label,
+      retryable: false,
+    };
+  }
   if (status === 'failed') {
     return {
       kind: 'parse-failed',
@@ -137,7 +150,7 @@ function statusText(
     case 'uploading':
       return t('toolbar.materialUploading', { percent: state.percent });
     case 'failed':
-      return t('workbench.material.uploadFailedShort');
+      return state.label ?? t('workbench.material.uploadFailedShort');
     case 'parse-failed':
       return t('workspace.knowledgeBase.status.failed');
     case 'parsing':
@@ -356,7 +369,7 @@ export function ComposerAttachments({
       size: entry.size,
       ...(state.kind === 'uploading'
         ? { caption: t('workbench.material.previewUploading', { percent: state.percent }) }
-        : state.kind === 'failed'
+        : entry.status === 'failed' && state.kind === 'failed'
           ? {
               caption: t('workbench.material.previewFailed', { reason: state.reason }),
               captionTone: 'error' as const,
@@ -461,6 +474,9 @@ export function blockSentence(
   block: AttachmentSendBlock,
   t: (key: string, values?: Record<string, unknown>) => string,
 ): string {
+  if (block.kind === 'blocked') {
+    return t('workspace.knowledgeBase.failure.content_blocked.description');
+  }
   return block.kind === 'failed'
     ? t('workbench.material.blockedFailed', { count: block.count })
     : t('workbench.material.blockedUploading', { count: block.count });

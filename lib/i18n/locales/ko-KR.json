@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "파일이 손상되었거나 보호됨",
           "description": "파일이 손상되었거나 보호되어 있습니다. 다른 사본을 업로드하세요"
+        },
+        "content_blocked": {
+          "label": "심사 미통과",
+          "description": "이 파일은 콘텐츠 심사를 통과하지 못해 사용할 수 없습니다"
         }
       },
       "status": {

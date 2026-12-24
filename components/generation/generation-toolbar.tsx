@@ -27,6 +27,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/lib/hooks/use-i18n';
+import { errorText } from '@/lib/i18n/error-text';
 import type { SettingsSection } from '@/lib/types/settings';
 import { PDF_PROVIDERS } from '@/lib/pdf/constants';
 import type { PDFProviderId } from '@/lib/pdf/types';
@@ -534,7 +535,9 @@ function truncationNotices(
 
 function materialMessageText(t: Translate, message: CourseMaterialMessage | undefined): string {
   if (!message) return '';
-  return message.text ?? (message.key ? t(message.key, message.values) : '');
+  return (
+    message.text ?? (message.key ? errorText(t, message.code, message.key, message.values) : '')
+  );
 }
 
 /** A file-type icon for a material, by its kind, MIME type and extension. */

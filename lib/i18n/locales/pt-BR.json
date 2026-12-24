@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "Arquivo danificado ou protegido",
           "description": "Arquivo danificado ou protegido. Envie outra cópia"
+        },
+        "content_blocked": {
+          "label": "Não aprovado",
+          "description": "Este arquivo não passou na revisão de conteúdo e não pode ser usado"
         }
       },
       "status": {

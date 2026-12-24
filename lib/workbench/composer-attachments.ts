@@ -145,19 +145,24 @@ export function retryingEntry(
 
 /**
  * What stops a send, if anything: a failed upload (the teacher must retry or
- * remove it, or the message would leave without it), then an upload still on
- * its way. A material still being parsed or transcribed does not: it is
+ * remove it, or the message would leave without it), a file the host's review
+ * refused (`blocked`, by material id), then an upload still on its way. A material still being parsed or transcribed does not: it is
  * already in the library and goes with the message.
  */
 export type AttachmentSendBlock =
   | { readonly kind: 'failed'; readonly count: number }
+  | { readonly kind: 'blocked' }
   | { readonly kind: 'uploading'; readonly count: number };
 
 export function attachmentSendBlock(
   list: readonly ComposerAttachment[],
+  blocked: (materialId: string) => boolean = () => false,
 ): AttachmentSendBlock | null {
   const failed = list.filter((entry) => entry.status === 'failed').length;
   if (failed > 0) return { kind: 'failed', count: failed };
+  if (list.some((entry) => entry.status === 'staged' && blocked(entry.material.materialId))) {
+    return { kind: 'blocked' };
+  }
   const uploading = list.filter((entry) => entry.status === 'uploading').length;
   if (uploading > 0) return { kind: 'uploading', count: uploading };
   return null;

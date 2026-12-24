@@ -45,6 +45,8 @@ import {
 } from '@/lib/types/material-extraction-failure';
 import { toast } from 'sonner';
 import { useI18n } from '@/lib/hooks/use-i18n';
+import { errorText } from '@/lib/i18n/error-text';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 import { cn } from '@/lib/utils/cn';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import {
@@ -443,11 +445,13 @@ function useLibraryUploads(onUploaded: () => void) {
         return true;
       } catch (error) {
         const message =
-          error instanceof WorkbenchMaterialUploadError
-            ? error.userMessage(t, locale)
-            : error instanceof Error
-              ? error.message
-              : t('workbench.material.uploadFailed', { name: file.name });
+          error instanceof UploadRefusedError
+            ? errorText(t, error.code, 'workbench.material.uploadFailedShort')
+            : error instanceof WorkbenchMaterialUploadError
+              ? error.userMessage(t, locale)
+              : error instanceof Error
+                ? error.message
+                : t('workbench.material.uploadFailed', { name: file.name });
         setEntries((current) =>
           current.map((item) => (item.id === entry.id ? { ...item, error: message } : item)),
         );

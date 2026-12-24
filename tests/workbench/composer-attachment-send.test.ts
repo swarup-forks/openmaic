@@ -17,6 +17,12 @@ vi.mock('@/lib/hooks/use-i18n', () => ({
 const toastError = vi.hoisted(() => vi.fn());
 vi.mock('sonner', () => ({ toast: { error: toastError, warning: vi.fn() } }));
 const upload = vi.hoisted(() => vi.fn());
+vi.mock('@/lib/owner-notifications-client', () => ({
+  watchOwnerNotifications: (listen: { onCaughtUp: () => void }) => {
+    queueMicrotask(listen.onCaughtUp);
+    return { close() {} };
+  },
+}));
 vi.mock('@/lib/workbench/material-upload', () => ({ uploadMaterialFile: upload }));
 vi.mock('@/lib/workbench/agent-skills', () => ({
   useAgentSkills: () => ({ skills: [], loading: false, error: null, reload: async () => {} }),
@@ -426,6 +432,35 @@ describe.each(['launch', 'follow'] as const)('the %s composer', (mode) => {
     expect(sendButton(container, mode).getAttribute('aria-disabled')).toBeNull();
     await act(async () => sendButton(container, mode).click());
     await until(() => expect(sends).toHaveLength(1));
+  });
+
+  it('holds the send for a file the host refused, which can only be removed', async () => {
+    const stored = storedMaterial('mat_blocked', 'notes.pdf', { processing: 'running' });
+    upload.mockResolvedValue(stored);
+    const others = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation(async (url, init) =>
+      String(url).endsWith('/materials/mat_blocked/snapshot')
+        ? Response.json({
+            ...stored,
+            processing: 'failed',
+            failure: { message: 'x', reasonCode: 'content_blocked' },
+          })
+        : others(url, init),
+    );
+    const container = await mount(mode);
+    await act(async () => setComposerText(input(container), 'explain this'));
+    await paste(container, [new File(['pdf'], 'notes.pdf', { type: 'application/pdf' })]);
+    await until(() =>
+      expect(query(container, 'workbench-attachment')?.getAttribute('data-status')).toBe('failed'),
+    );
+    const reason = await openFailure(container);
+    expect(reason.textContent).toContain(
+      'workspace.knowledgeBase.failure.content_blocked.description',
+    );
+    expect(reason.querySelector('[data-testid="workbench-attachment-retry"]')).toBeNull();
+    expect(sendButton(container, mode).getAttribute('aria-disabled')).toBe('true');
+    await act(async () => sendButton(container, mode).click());
+    expect(sends).toEqual([]);
   });
 
   it('holds the send while an upload runs, and a removed upload never comes back', async () => {

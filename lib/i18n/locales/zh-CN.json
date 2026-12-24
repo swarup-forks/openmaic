@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "文件损坏或已加密",
           "description": "文件损坏或已加密，请换一份上传"
+        },
+        "content_blocked": {
+          "label": "未通过审核",
+          "description": "文件没有通过内容审核，不能使用"
         }
       },
       "status": {

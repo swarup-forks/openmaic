@@ -27,6 +27,7 @@ import {
   parseLibraryMaterial,
 } from '@/lib/workbench/material-library-client';
 import { uploadMaterialFile } from '@/lib/workbench/material-upload';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 import { useFollowedMaterials } from '@/lib/workbench/use-followed-materials';
 import { RuntimeApiError, type MaterialSnapshot } from '@/runtime/contract/generated/sdk';
 
@@ -40,11 +41,15 @@ import {
 
 export type CourseMaterialStatus = 'uploading' | 'extracting' | 'ready' | 'failed';
 
-/** A translatable message: a key with its values, or the server's own text. */
+/**
+ * A translatable message: a key with its values, or the server's own text. A
+ * sentence there is for `code` comes before the key.
+ */
 export interface CourseMaterialMessage {
   key?: string;
   values?: Record<string, string | number>;
   text?: string;
+  code?: string;
 }
 
 export interface CourseMaterialEntry extends SelectedCourseMaterial {
@@ -81,6 +86,9 @@ const UPLOAD_REFUSALS: Readonly<Record<number, string>> = {
 };
 
 function uploadFailure(error: unknown, name: string): CourseMaterialMessage {
+  if (error instanceof UploadRefusedError) {
+    return { code: error.code, key: 'upload.materialUploadFailed', values: { name } };
+  }
   const refusal = error instanceof RuntimeApiError ? UPLOAD_REFUSALS[error.status] : undefined;
   return { key: refusal ?? 'upload.materialUploadFailed', values: { name } };
 }

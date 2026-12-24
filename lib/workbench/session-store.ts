@@ -46,6 +46,7 @@ import {
 } from './material-upload-policy';
 import { fetchMaterialPolicy, type MaterialPolicy } from '@/lib/generation-run-client/api';
 import { uploadMaterialFile } from '@/lib/workbench/material-upload';
+import { UploadRefusedError } from '@/lib/workbench/upload-refused';
 import { RuntimeApiError, type MaterialSnapshot } from '@/runtime/contract/generated/sdk';
 
 export type ChatNodeKind =
@@ -2374,7 +2375,7 @@ export async function uploadWorkbenchMaterial(
   try {
     stored = await uploadMaterialFile(file, { mimeType, onProgress });
   } catch (error) {
-    if (!(error instanceof RuntimeApiError)) throw error;
+    if (!(error instanceof RuntimeApiError) || error instanceof UploadRefusedError) throw error;
     throw new WorkbenchMaterialUploadError(error.message, error.status);
   }
   return {

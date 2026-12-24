@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "Tệp bị hỏng hoặc được bảo vệ",
           "description": "Tệp bị hỏng hoặc được bảo vệ. Hãy tải lên bản khác"
+        },
+        "content_blocked": {
+          "label": "Không được duyệt",
+          "description": "Tệp này không qua được kiểm duyệt nội dung nên không thể sử dụng"
         }
       },
       "status": {

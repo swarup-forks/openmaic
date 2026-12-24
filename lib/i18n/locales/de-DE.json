@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "Datei beschädigt oder geschützt",
           "description": "Datei beschädigt oder geschützt. Bitte eine andere Kopie hochladen"
+        },
+        "content_blocked": {
+          "label": "Nicht freigegeben",
+          "description": "Diese Datei hat die Inhaltsprüfung nicht bestanden und kann nicht verwendet werden"
         }
       },
       "status": {

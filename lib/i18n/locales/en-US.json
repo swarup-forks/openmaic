@@ -2500,6 +2500,10 @@
         "file_unreadable": {
           "label": "File damaged or protected",
           "description": "File damaged or protected. Upload another copy"
+        },
+        "content_blocked": {
+          "label": "Not approved",
+          "description": "This file did not pass the content review and cannot be used"
         }
       },
       "status": {
