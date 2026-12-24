@@ -5,6 +5,7 @@ import type { Queryable } from '@openmaic/storage/document/pg';
 
 import { SandboxError } from '@/lib/sandbox/errors';
 import { authorizeCourseRead } from '@/lib/server/courses/access';
+import { principalFromStoredOwner } from '@/lib/server/identity/stored-owner';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 
 import { LearningStore } from './store';
@@ -12,7 +13,7 @@ import { LearningStore } from './store';
 const unavailable = () =>
   new SandboxError('PBL_NOT_FOUND', 404, 'Learning session is unavailable.');
 
-export async function authorizeProjectCourse(
+export async function readableProjectAuthor(
   db: Queryable,
   principal: OwnerPrincipal,
   stageId: string,
@@ -26,11 +27,34 @@ export async function authorizeProjectCourse(
       'SELECT owner_id FROM stage_meta WHERE stage_id=$1 AND deleted_at IS NULL',
       [stageId],
     );
-    if (!rows[0]) throw unavailable();
-    return rows[0].owner_id;
+    return rows[0]?.owner_id ?? null;
   } catch (error) {
-    if (error instanceof DocumentNotFoundError) throw unavailable();
+    if (error instanceof DocumentNotFoundError) return null;
     throw error;
+  }
+}
+
+export async function authorizeProjectCourse(
+  db: Queryable,
+  principal: OwnerPrincipal,
+  stageId: string,
+) {
+  const authorId = await readableProjectAuthor(db, principal, stageId);
+  if (!authorId) throw unavailable();
+  return authorId;
+}
+
+/** A worker must be able to recheck a share without borrowing request credentials. */
+export async function authorizeStudyWorker(db: Queryable, ownerId: string, stageId: string) {
+  try {
+    await authorizeCourseRead(db, principalFromStoredOwner(ownerId), stageId);
+  } catch (error) {
+    if (!(error instanceof DocumentNotFoundError)) throw error;
+    throw new SandboxError(
+      'PBL_BACKGROUND_ACCESS_REQUIRED',
+      403,
+      'This course must be available to the learner for background study.',
+    );
   }
 }
 
