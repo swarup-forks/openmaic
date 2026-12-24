@@ -690,9 +690,17 @@ export class SandboxService {
     });
   }
 
-  async startCommand(id: string, body: Record<string, unknown>, epoch?: number) {
+  async startCommand(
+    id: string,
+    body: Record<string, unknown>,
+    epoch?: number,
+    transaction?: WithTransaction,
+  ) {
     await this.mutation(id, 'command');
-    return this.store.exclusive(id, () => this.startCommandUnlocked(id, body, epoch));
+    return this.store.exclusive(id, async () => {
+      const dispatch = await this.prepareCommandUnlocked(id, body, epoch, { transaction });
+      return dispatch();
+    });
   }
 
   /** Host-only entry point for oversized assessment scripts. */
@@ -755,11 +763,6 @@ export class SandboxService {
     });
   }
 
-  private async startCommandUnlocked(id: string, body: Record<string, unknown>, epoch?: number) {
-    const dispatch = await this.prepareCommandUnlocked(id, body, epoch);
-    return dispatch();
-  }
-
   private async prepareCommandUnlocked(
     id: string,
     body: Record<string, unknown>,
@@ -768,10 +771,12 @@ export class SandboxService {
       purpose,
       defer,
       assessmentFile,
+      transaction,
     }: {
       purpose?: 'application';
       defer?: boolean;
       assessmentFile?: boolean;
+      transaction?: WithTransaction;
     } = {},
   ) {
     assertSandboxId(body.requestId);
@@ -809,7 +814,14 @@ export class SandboxService {
     const hash = createHash('sha256')
       .update(JSON.stringify(purpose ? { ...input, purpose } : input))
       .digest('hex');
-    const created = await this.store.reserveCommand(row, input.id, hash, epoch, purpose);
+    const created = await this.store.reserveCommand(
+      row,
+      input.id,
+      hash,
+      epoch,
+      purpose,
+      transaction,
+    );
     return async (): Promise<SandboxCommandResult> => {
       if (created) {
         let dispatched = false;
@@ -983,16 +995,28 @@ export class SandboxService {
     return { cols, rows };
   }
 
-  async createTerminal(id: string, body: Record<string, unknown>, epoch?: number) {
+  async createTerminal(
+    id: string,
+    body: Record<string, unknown>,
+    epoch?: number,
+    transaction?: WithTransaction,
+  ) {
     await this.mutation(id, 'terminal');
-    return this.store.exclusive(id, () => this.createTerminalUnlocked(id, body, epoch));
+    return this.store.exclusive(id, () =>
+      this.createTerminalUnlocked(id, body, epoch, transaction),
+    );
   }
 
-  private async createTerminalUnlocked(id: string, body: Record<string, unknown>, epoch?: number) {
+  private async createTerminalUnlocked(
+    id: string,
+    body: Record<string, unknown>,
+    epoch?: number,
+    transaction?: WithTransaction,
+  ) {
     assertSandboxId(body.requestId);
     const { cols, rows } = this.terminalSize(body.cols ?? 80, body.rows ?? 24);
     const env = await this.running(id);
-    const reserved = await this.store.reserveTerminal(env, body.requestId, epoch);
+    const reserved = await this.store.reserveTerminal(env, body.requestId, epoch, transaction);
     if (reserved.created) {
       try {
         const pid = await this.provider.createTerminal(

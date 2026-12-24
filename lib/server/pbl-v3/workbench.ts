@@ -1,4 +1,6 @@
 import 'server-only';
+import type { WithTransaction } from '@openmaic/storage/document/pg';
+import type { PoolClient } from 'pg';
 import { notifyDurableAgentEvent } from '@/lib/server/agent-runtime/event-notify-bus';
 import { recordLearningEvidence } from './evidence';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
@@ -284,18 +286,22 @@ export async function workbenchCommand(
       (typeof command.text !== 'string' || !command.text.trim() || command.text.length > 16000)
     )
       throw sandboxInvalid('Enter a command of at most 16000 characters.');
-    const invalidate = async () => {
-      // File preconditions are checked before this callback. A stale hash must
-      // leave both the shared key and the per-study reservation unused.
-      row = await studyTransaction(store, admission, async (db) => {
-        if (!receipt)
-          await db.query(
-            'INSERT INTO pbl_v3_commands(study_id,id,hash,result,stage_key) VALUES($1,$2,$3,NULL,$4)',
-            [id, receiptId, hash, stageKey(row)],
-          );
-        return store.commit(db, row, invalidateWorkspace(row, command.path));
-      });
+    const invalidate = async (db: PoolClient) => {
+      if (!receipt)
+        await db.query(
+          'INSERT INTO pbl_v3_commands(study_id,id,hash,result,stage_key) VALUES($1,$2,$3,NULL,$4)',
+          [id, receiptId, hash, stageKey(row)],
+        );
+      row = await store.commit(db, row, invalidateWorkspace(row, command.path));
     };
+    // Commit the receipt and revision only with a successful sandbox reservation.
+    // The provider is called after this transaction, never on a rejected request.
+    const reserve: WithTransaction = (apply) =>
+      studyTransaction(store, admission, async (db) => {
+        const reserved = await apply(db);
+        await invalidate(db);
+        return reserved;
+      });
     const result = await withLearningWorkspaceAccess(
       {
         ownerId: principal.ownerId,
@@ -315,10 +321,9 @@ export async function workbenchCommand(
               expectedHash: command.expectedHash,
               text: command.text,
             },
-            invalidate,
+            () => studyTransaction(store, admission, invalidate),
           );
         if (command.action === 'run') {
-          await invalidate();
           return service.startCommand(
             environmentId,
             {
@@ -327,10 +332,10 @@ export async function workbenchCommand(
               timeoutMs: Math.min(300000, (await service.capabilities()).lifetimeMs),
             },
             command.epoch,
+            reserve,
           );
         }
         if (command.action === 'terminal') {
-          await invalidate();
           return service.createTerminal(
             environmentId,
             {
@@ -339,6 +344,7 @@ export async function workbenchCommand(
               rows: 28,
             },
             command.epoch,
+            reserve,
           );
         }
         throw sandboxInvalid('Unknown workbench operation.');

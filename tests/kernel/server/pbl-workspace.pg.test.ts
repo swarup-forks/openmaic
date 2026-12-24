@@ -25,7 +25,7 @@ const pty = vi.hoisted(() => ({
 vi.mock('@/lib/server/sandbox/preview', () => ({ previewConfig: () => ({}) }));
 vi.mock('@/lib/server/sandbox/settings', () => ({
   assertSandboxSettingsRevision: async () => {},
-  resolvedSandboxConfig: async () => ({ fingerprint: 'test' }),
+  resolvedSandboxConfig: async () => ({ fingerprint: 'test', lifetimeMs: 300_000 }),
 }));
 vi.mock('@/lib/server/sandbox/providers/e2b-compatible', () => ({
   E2BCompatibleSandboxProvider: class {
@@ -196,6 +196,23 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('programming workspaces over the R
     write();
     expect((await frames.next()).done).toBe(true);
     expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it('leaves the key and progress untouched when a terminal or command is refused', async () => {
+    pty.start.mockClear();
+    const { client, id, environmentId, revision, epoch } = await fixture();
+    const body = { environmentId, revision, epoch };
+    const request = { id, body, idempotencyKey: randomUUID() };
+    for (let i = 0; i < 2; i++)
+      await expect(client.pblWorkspaceTerminal(request)).rejects.toMatchObject({ status: 409 });
+    const run = (text: string) => client.pblWorkspaceRun({ ...request, body: { ...body, text } });
+    await expect(run('\u20ac'.repeat(12_000))).rejects.toMatchObject({ status: 400 });
+    expect(await client.getPblWorkspace({ id })).toMatchObject({ revision });
+    expect(pty.start).not.toHaveBeenCalled();
+    const accepted = await run('pwd');
+    expect(accepted).toMatchObject({ duplicate: false, seq: revision + 1 });
+    expect(await run('pwd')).toMatchObject({ duplicate: true, seq: accepted.seq });
+    expect(pty.start).toHaveBeenCalledOnce();
   });
 
   it('refuses a changed file before claiming the key or invalidating progress', async () => {

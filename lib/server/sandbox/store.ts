@@ -146,8 +146,9 @@ export class SandboxStore {
     fingerprint: string,
     epoch?: number,
     purpose?: 'application',
+    transaction = this.persistence.withTransaction,
   ): Promise<boolean> {
-    return this.persistence.withTransaction(async (tx) => {
+    return transaction(async (tx) => {
       await fenceOwnerWrite(tx, row.owner_id);
       await this.assertWorkspaceEpoch(tx, row, epoch);
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1, 0))', [
@@ -241,8 +242,13 @@ export class SandboxStore {
     });
   }
 
-  async reserveTerminal(row: SandboxRow, id: string, epoch?: number) {
-    return this.persistence.withTransaction(async (tx) => {
+  async reserveTerminal(
+    row: SandboxRow,
+    id: string,
+    epoch?: number,
+    transaction = this.persistence.withTransaction,
+  ) {
+    return transaction(async (tx) => {
       await fenceOwnerWrite(tx, row.owner_id);
       await this.assertWorkspaceEpoch(tx, row, epoch);
       await tx.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))', [
