@@ -94,6 +94,15 @@ export const SessionQuestion = Type.Object({
 });
 export type SessionQuestion = Static<typeof SessionQuestion>;
 
+/** Why the latest turn failed. */
+export const SessionFailure = Type.Object({
+  message: Type.String({ description: 'For whoever looks into it: in English, or a host’s text.' }),
+  errorCode: Type.Optional(
+    Type.String({ description: 'A code as a refused request has, or a host’s own.' }),
+  ),
+});
+export type SessionFailure = Static<typeof SessionFailure>;
+
 export const SessionSnapshot = Type.Object({
   ...sessionFields,
   seq: Type.Integer({
@@ -101,7 +110,7 @@ export const SessionSnapshot = Type.Object({
     description: 'The newest event of the log: follow the events from here.',
   }),
   question: Type.Optional(SessionQuestion),
-  error: Type.Optional(Type.String({ description: 'Why the latest turn failed.' })),
+  error: Type.Optional(SessionFailure),
   cancelRequested: Type.Boolean({ description: 'It was asked to stop and has not yet.' }),
   queueWait: Type.Boolean({
     description:
@@ -266,7 +275,7 @@ export const SessionEvent = Type.Object({
       '`message_update` and `message_end` `{ message: { role, content } }`, an update holding the message so far, not a piece of it;',
       '`tool_execution_start` `{ toolCallId, toolName, args }` and `tool_execution_end` `{ toolCallId, toolName, result, isError }`;',
       '`session_updated` `{ status, title, awaitingAnswer, courseId, cancelRequested, deleted }`, all of them each time;',
-      '`session_end` `{ status, error? }`;',
+      '`session_end` `{ status, error?, errorCode? }`;',
       '`stage_link` `{ stageId, title, url }`, a course the agent made or handed back;',
       '`library_changed` `{ change }`, a course or folder was created, moved or renamed;',
       '`media_ready` `{ ref, stageId, status, src?, errorCode? }`.',

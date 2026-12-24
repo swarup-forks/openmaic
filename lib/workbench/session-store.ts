@@ -172,6 +172,8 @@ export interface ChatNode {
    * recognise as the same fact.
    */
   detail?: string;
+  /** System notices only: the code of the failure, which its sentence is chosen by. */
+  errorCode?: string;
   /**
    * System notices only: what the user can DO about it, one short clause on
    * its own line. Separate from `text` so the summary stays a statement of
@@ -1945,6 +1947,10 @@ export function foldEvent(state: WorkbenchFold, event: WorkbenchEvent): Workbenc
                 }
               : {}),
             ...(cause ? { detail: cause } : {}),
+            // The reason of a context-budget failure is said by its own copy.
+            ...(!budgetCopyKey && typeof data.errorCode === 'string'
+              ? { errorCode: data.errorCode }
+              : {}),
           },
         ];
         break;
