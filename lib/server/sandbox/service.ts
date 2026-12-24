@@ -722,8 +722,13 @@ export class SandboxService {
   /** Reserve a visible application writer before releasing the learning lock.
    * Concurrent Stop/write operations can cancel even an undispatched command.
    */
-  async prepareApplicationCommand(id: string, body: Record<string, unknown>, epoch: number) {
-    return this.applicationCommand(id, body, epoch, true);
+  async prepareApplicationCommand(
+    id: string,
+    body: Record<string, unknown>,
+    epoch: number,
+    transaction?: WithTransaction,
+  ) {
+    return this.applicationCommand(id, body, epoch, true, transaction);
   }
 
   private async applicationCommand(
@@ -731,6 +736,7 @@ export class SandboxService {
     body: Record<string, unknown>,
     epoch: number,
     defer: true,
+    transaction?: WithTransaction,
   ): Promise<() => Promise<SandboxCommandResult>>;
   private async applicationCommand(
     id: string,
@@ -743,6 +749,7 @@ export class SandboxService {
     body: Record<string, unknown>,
     epoch: number,
     defer: boolean,
+    transaction?: WithTransaction,
   ) {
     await this.mutation(id, 'preview');
     await this.mutation(id, 'command');
@@ -757,7 +764,7 @@ export class SandboxService {
           timeoutMs: 3_585_000,
         },
         epoch,
-        { purpose: 'application', defer },
+        { purpose: 'application', defer, transaction },
       );
       return defer ? dispatch : dispatch();
     });
@@ -1098,17 +1105,19 @@ export class SandboxService {
 
   async closeTerminal(id: string, terminalId: string) {
     await this.binding(id);
-    return this.store.exclusive(id, async () => {
-      const { env, terminal } = await this.terminalBinding(id, terminalId);
-      if (terminal.state === 'closed') return { id: terminal.id, state: terminal.state };
-      // terminalBinding completed process discovery under the creation lock.
-      // A failed/ambiguous lookup throws and retains the reservation. An explicit
-      // close may retire a no-match reservation; reads never discard an unknown ID.
-      if (terminal.pid !== null)
-        await this.provider.closeTerminal(env.resource_id, env.id, terminal.pid, terminal.id);
-      const updated = await this.store.setTerminal(env, terminal.id, 'closed', terminal.pid);
-      return { id: updated.id, state: updated.state };
-    });
+    return this.store.exclusive(id, () => this.closeTerminalUnlocked(id, terminalId));
+  }
+
+  private async closeTerminalUnlocked(id: string, terminalId: string) {
+    const { env, terminal } = await this.terminalBinding(id, terminalId);
+    if (terminal.state === 'closed') return { id: terminal.id, state: terminal.state };
+    // terminalBinding completed process discovery under the creation lock.
+    // A failed/ambiguous lookup throws and retains the reservation. An explicit
+    // close may retire a no-match reservation; reads never discard an unknown ID.
+    if (terminal.pid !== null)
+      await this.provider.closeTerminal(env.resource_id, env.id, terminal.pid, terminal.id);
+    const updated = await this.store.setTerminal(env, terminal.id, 'closed', terminal.pid);
+    return { id: updated.id, state: updated.state };
   }
 
   async terminalStream(id: string, terminalId: string, signal: AbortSignal) {
@@ -1184,15 +1193,18 @@ export class SandboxService {
   }
 
   /** Application commands remain managed writers. Cancellation must settle before evidence. */
-  async stopApplications(id: string, signal?: AbortSignal) {
+  async stopApplications(id: string, signal?: AbortSignal, beforeCancel?: () => Promise<void>) {
     const row = await this.binding(id);
-    await this.store.exclusive(id, (pause) => this.stopApplicationsUnlocked(row, pause, signal));
+    await this.store.exclusive(id, (pause) =>
+      this.stopApplicationsUnlocked(row, pause, signal, beforeCancel),
+    );
   }
 
   private async stopApplicationsUnlocked(
     row: SandboxRow,
     pause: PauseApplication,
     signal?: AbortSignal,
+    beforeCancel?: () => Promise<void>,
   ) {
     let stopped = false;
     for (const cmd of await this.store.listCommands(row)) {
@@ -1200,6 +1212,9 @@ export class SandboxService {
       let result = await this.command(row.id, cmd.id, signal);
       if (!['starting', 'running', 'unknown'].includes(result.state)) continue;
       await pause(row.workspace_id);
+      // The active command and the environment lock are now ours. Admit the
+      // stop once, immediately before issuing the first cancellation.
+      if (!stopped) await beforeCancel?.();
       await this.cancelCommand(row.id, cmd.id);
       stopped = true;
       const deadline = Date.now() + 5_000;
@@ -1390,17 +1405,23 @@ export class SandboxService {
 
   async stopWorkspace(id: string, observedEpoch?: number, transaction?: WithTransaction) {
     const row = await this.binding(id);
-    const targets = await this.store.revokePreviews(
-      row,
-      observedEpoch ?? row.preview_epoch,
-      transaction,
-    );
-    if (!targets) throw sandboxConflict('Workspace was stopped.', 'WORKSPACE_STOPPED');
-    for (const command of targets.commands)
-      if (['starting', 'running', 'unknown'].includes(command.state))
-        await this.cancelCommand(id, command.id);
-    for (const terminal of targets.terminals)
-      if (terminal.state !== 'closed') await this.closeTerminal(id, terminal.id);
+    // Closing a terminal needs the creation lock. Without a terminal, Stop must
+    // still fence an in-flight command that has not reserved its epoch yet.
+    const hasTerminal = (await this.store.listTerminals(row)).some((t) => t.state !== 'closed');
+    const stop = async () => {
+      const targets = await this.store.revokePreviews(
+        row,
+        { epoch: observedEpoch ?? row.preview_epoch, terminalLocked: hasTerminal },
+        transaction,
+      );
+      if (!targets) throw sandboxConflict('Workspace was stopped.', 'WORKSPACE_STOPPED');
+      for (const command of targets.commands)
+        if (['starting', 'running', 'unknown'].includes(command.state))
+          await this.cancelCommand(id, command.id);
+      for (const terminal of targets.terminals)
+        if (terminal.state !== 'closed') await this.closeTerminalUnlocked(id, terminal.id);
+    };
+    return hasTerminal ? this.store.exclusive(id, stop) : stop();
   }
 
   /** Only the authenticated preview gateway calls this; grants are server-issued, not owner input. */

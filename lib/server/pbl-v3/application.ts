@@ -1,6 +1,7 @@
 import 'server-only';
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import type { WithTransaction } from '@openmaic/storage/document/pg';
 import type { OwnerPrincipal } from '@/lib/server/identity/types';
 import type { ApplicationObservation } from '@/lib/pbl/v3/application';
 import { SandboxService } from '@/lib/server/sandbox/service';
@@ -11,6 +12,7 @@ import {
 import { previewConfig } from '@/lib/server/sandbox/preview';
 import { SandboxError, sandboxConflict, sandboxInvalid } from '@/lib/sandbox/errors';
 import { LearningStore, type Study } from './store';
+import { authorizeStudyWorker } from './study-access';
 import { studyTransaction, type StudyAdmission } from './commands';
 import { projectFor, readFiles, requireEnvironment, stageKey } from './runtime';
 import {
@@ -311,6 +313,24 @@ async function observeCurrentApplication(
   });
 }
 
+// The preview gateway reopens the study with the stored learner identity.
+// Check that identity before starting a process or issuing a fresh grant.
+async function applicationStudy(
+  store: LearningStore,
+  ownerId: string,
+  request: ApplicationRequest,
+) {
+  const row = await store.get(request.studyId, ownerId);
+  if (
+    row.project_author &&
+    row.project_author !== ownerId &&
+    request.action !== 'stop' &&
+    request.action !== 'status'
+  )
+    await authorizeStudyWorker(store.pool, ownerId, row.stage_id);
+  return row;
+}
+
 // A retried launch can inspect only the run it originally started or attached
 // to. Keep grants out of receipts and never send the launch to the provider again.
 export async function observeApplicationLaunch(
@@ -318,7 +338,7 @@ export async function observeApplicationLaunch(
   store: LearningStore,
   request: ApplicationRequest,
 ) {
-  const row = await store.get(request.studyId, principal.ownerId);
+  const row = await applicationStudy(store, principal.ownerId, request);
   const { rows } = await store.pool.query<{ command_id: string }>(
     `SELECT result->>'commandId' AS command_id FROM pbl_v3_commands
      WHERE study_id=$1 AND id IN ($2,$3)`,
@@ -350,8 +370,8 @@ export async function applicationRequest(
     throw sandboxInvalid('The application source sequence is invalid.');
   const request = { ...parsed.data, sourceSequence, pageOrigin },
     store = await LearningStore.open(principal);
+  const row = await applicationStudy(store, principal.ownerId, request);
   if (request.action === 'frontend') {
-    const row = await store.get(request.studyId, principal.ownerId);
     const application = projectFor(row).application;
     if (!application?.frontendPath)
       throw sandboxInvalid('This project has no standalone frontend.');
@@ -380,7 +400,6 @@ export async function applicationRequest(
     );
   }
   if (request.action === 'renew' || request.action === 'status') {
-    const row = await store.get(request.studyId, principal.ownerId);
     const application = projectFor(row).application;
     if (!application) throw sandboxInvalid('This project does not declare an application.');
     const service = await SandboxService.forOwner(principal);
@@ -402,14 +421,13 @@ export async function applicationRequest(
     return observeCurrentApplication(store, row, service, request);
   }
   // A slow provider lease check must not hold the shared study mutation lock.
-  const before = await store.get(request.studyId, principal.ownerId);
-  const project = projectFor(before);
+  const project = projectFor(row);
   if (!project.application) throw sandboxInvalid('This project does not declare an application.');
-  await assertApplicationBinding(store, before, request);
+  await assertApplicationBinding(store, row, request);
   const environmentId = request.environmentId;
   const service = await SandboxService.forOwner(principal);
-  await assertEnvironmentWritable(store, before.id, before.owner_id, environmentId);
-  assertEnvironmentReady(await touchEnvironment(store, before, service));
+  await assertEnvironmentWritable(store, row.id, row.owner_id, environmentId);
+  assertEnvironmentReady(await touchEnvironment(store, row, service));
   const result = await store.exclusive(request.studyId, async () => {
     const row = await store.get(request.studyId, principal.ownerId);
     const application = project.application!;
@@ -430,7 +448,7 @@ export async function applicationRequest(
     };
     return withLearningWorkspaceAccess(scope, async () => {
       let dispatch: (() => Promise<unknown>) | undefined;
-      const launch = async (run: ApplicationRun) => {
+      const launch = async (run: ApplicationRun, transaction?: WithTransaction) => {
         const body = {
           requestId: run.commandId,
           command:
@@ -443,13 +461,19 @@ export async function applicationRequest(
                 : [],
             ),
         };
-        dispatch = await service.prepareApplicationCommand(environmentId, body, request.epoch);
+        dispatch = await service.prepareApplicationCommand(
+          environmentId,
+          body,
+          request.epoch,
+          transaction,
+        );
       };
       if (request.action === 'stop') {
         if (request.runId && (await lastApplicationRun(store, row))?.commandId !== request.runId)
           throw sandboxConflict('The running application changed.', 'PROGRESS_CHANGED');
-        if (admission) await studyTransaction(store, admission, async () => undefined);
-        await service.stopApplications(environmentId);
+        await service.stopApplications(environmentId, undefined, async () => {
+          if (admission) await studyTransaction(store, admission, async () => undefined);
+        });
         return {
           observedAt: new Date().toISOString(),
           state: 'stopped',
@@ -523,9 +547,19 @@ export async function applicationRequest(
                FROM pbl_v3_commands WHERE study_id=$1 AND id LIKE 'application:%'`,
             [row.id, receiptId, hash, JSON.stringify(run), stageKey(row)],
           );
-        if (admission) await studyTransaction(store, admission, reserve);
-        else await reserve(store.pool);
-        await launch(run);
+        if (admission) {
+          // Commit the launch intent and the sandbox reservation together. A
+          // rejected reservation must not leave an unstartable run on replay.
+          await launch(run, (apply) =>
+            studyTransaction(store, admission, async (db) => {
+              await reserve(db);
+              return apply(db);
+            }),
+          );
+        } else {
+          await reserve(store.pool);
+          await launch(run);
+        }
       } else if (admission && previous) {
         // An open can attach to an earlier launch. This binding must not
         // count as another launch when resolving lastApplicationRun.

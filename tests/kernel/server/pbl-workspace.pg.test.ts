@@ -20,9 +20,9 @@ const pty = vi.hoisted(() => ({
   close: vi.fn(),
   mutate: vi.fn(),
   start: vi.fn(),
+  cancel: vi.fn(),
   probe: vi.fn(),
 }));
-vi.mock('@/lib/server/sandbox/preview', () => ({ previewConfig: () => ({}) }));
 vi.mock('@/lib/server/sandbox/settings', () => ({
   assertSandboxSettingsRevision: async () => {},
   resolvedSandboxConfig: async () => ({ fingerprint: 'test', lifetimeMs: 300_000 }),
@@ -30,9 +30,20 @@ vi.mock('@/lib/server/sandbox/settings', () => ({
 vi.mock('@/lib/server/sandbox/providers/e2b-compatible', () => ({
   E2BCompatibleSandboxProvider: class {
     startCommand = pty.start;
+    async previewLifetime() {
+      return Date.now() + 60_000;
+    }
+    cancelCommand = pty.cancel;
     observeApplication = pty.probe;
     async readCommand(_resource: string, _environment: string, id: string) {
-      return { id, state: 'running', stdout: '', stderr: '', exitCode: null, truncated: false };
+      return {
+        id,
+        state: pty.cancel.mock.calls.some((args) => args[2] === id) ? 'cancelled' : 'running',
+        stdout: '',
+        stderr: '',
+        exitCode: null,
+        truncated: false,
+      };
     }
     mutateFile = pty.mutate;
     async listWorkspace() {
@@ -58,9 +69,17 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('programming workspaces over the R
   const owner = 'workspace-owner';
   let kernel: Kernel;
   beforeAll(async () => {
+    vi.stubEnv('OPENMAIC_SANDBOX_PREVIEW_TRANSPORT', 'sdk');
+    vi.stubEnv('OPENMAIC_SANDBOX_PREVIEW_ORIGIN', 'http://{id}.localhost:4999');
+    vi.stubEnv('OPENMAIC_APP_ORIGIN', 'http://localhost:3000');
+    vi.stubEnv('OPENMAIC_SECRET_KEY', randomUUID());
+    vi.stubEnv('OPENMAIC_PREVIEW_GATEWAY_KEY', randomUUID());
     kernel = await bootKernel('kernel_pbl_workspace');
   }, 30_000);
-  afterAll(async () => kernel?.close());
+  afterAll(async () => {
+    vi.unstubAllEnvs();
+    await kernel?.close();
+  });
 
   async function fixture(withTerminal = true, author = owner) {
     const client = kernel.as(owner);
@@ -358,6 +377,13 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('programming workspaces over the R
   it('stops the observed generation exactly once and refuses a stale stop with a fresh key', async () => {
     const { client, id, environmentId, revision, epoch } = await fixture();
     const stop = { id, idempotencyKey: randomUUID(), body: { environmentId, revision, epoch } };
+    await whileBusy(environmentId, async () => {
+      await expect(client.pblWorkspaceStop(stop)).rejects.toMatchObject({ status: 409 });
+    });
+    expect(await client.getPblWorkspace({ id })).toMatchObject({
+      epoch,
+      terminals: [{ state: 'running' }],
+    });
     expect(await client.pblWorkspaceStop(stop)).toMatchObject({
       duplicate: false,
       result: { stopped: true },
@@ -371,5 +397,142 @@ describe.skipIf(!process.env.PG_CONTRACT_URL)('programming workspaces over the R
       terminals: [{ state: 'closed' }],
     });
     expect(pty.close).toHaveBeenCalledOnce();
+  });
+
+  async function whileBusy<T>(environmentId: string, run: () => Promise<T>) {
+    const held = await kernel.pool.connect();
+    const lock = ['sandbox.environment:' + environmentId];
+    try {
+      await held.query('SELECT pg_advisory_lock(hashtextextended($1,0))', lock);
+      return await run();
+    } finally {
+      await held.query('SELECT pg_advisory_unlock(hashtextextended($1,0))', lock);
+      held.release();
+    }
+  }
+
+  function sharedAccess(courseId: string) {
+    const access = { worker: false };
+    resetPersistenceHooksForTests();
+    configurePersistenceHooks({
+      name: 'test',
+      library: {
+        name: 'shared',
+        list: async ({ principal }) =>
+          principal.ownerId === owner && (access.worker || principal.assurance === 'verified')
+            ? [courseId]
+            : [],
+      },
+    });
+    onTestFinished(resetPersistenceHooksForTests);
+    return access;
+  }
+
+  it('accepts shared application controls only with access and the environment lock', async () => {
+    const { client, courseId, id, environmentId, revision, epoch, project } = await fixture(
+      false,
+      'author',
+    );
+    const access = sharedAccess(courseId);
+    const original = project.application;
+    project.application = {
+      title: 'Demo',
+      description: 'Example',
+      argv: ['python', 'main.py'],
+      port: 8000,
+      healthPath: '/health',
+    };
+    onTestFinished(() => {
+      project.application = original;
+    });
+    const sourceHash = applicationFingerprint({ 'src/demo.py': 'original' });
+    pty.probe.mockResolvedValue(JSON.stringify({ sourceHash, httpStatus: 200 }));
+    pty.cancel.mockClear();
+    pty.start.mockClear();
+    const body = { environmentId, revision, epoch };
+    const runId = randomUUID();
+    const launch = { id, body, idempotencyKey: runId };
+    const busy = { status: 409, reason: 'ENVIRONMENT_BUSY' };
+    const denied = { status: 403, code: 'PBL_BACKGROUND_ACCESS_REQUIRED' };
+    await expect(client.pblApplicationOpen(launch)).rejects.toMatchObject(denied);
+    access.worker = true;
+    const prepare = SandboxService.prototype.prepareApplicationCommand;
+    // Another operation can acquire the lock after the initial file checks.
+    const contention = vi
+      .spyOn(SandboxService.prototype, 'prepareApplicationCommand')
+      .mockImplementationOnce(async function (this: SandboxService, ...args) {
+        return whileBusy(environmentId, () => prepare.apply(this, args));
+      });
+    try {
+      await expect(client.pblApplicationOpen(launch)).rejects.toMatchObject(busy);
+    } finally {
+      contention.mockRestore();
+    }
+    expect(pty.start).not.toHaveBeenCalled();
+    expect(await client.pblApplicationOpen(launch)).toMatchObject({
+      duplicate: false,
+      result: { state: 'running' },
+    });
+    expect(pty.start).toHaveBeenCalledOnce();
+    const request = { id, body: { ...body, runId }, idempotencyKey: randomUUID() };
+    access.worker = false;
+    await expect(client.pblApplicationOpen(launch)).rejects.toMatchObject(denied);
+    await expect(
+      client.pblApplicationRenew({ ...request, body: { ...request.body, sourceSequence: '0' } }),
+    ).rejects.toMatchObject(denied);
+    await expect(
+      client.pblApplicationRestart({ ...launch, idempotencyKey: randomUUID() }),
+    ).rejects.toMatchObject(denied);
+    await expect(
+      client.pblApplicationStatus({ ...launch, idempotencyKey: randomUUID() }),
+    ).resolves.toMatchObject({ result: { state: 'running' } });
+    await whileBusy(environmentId, async () => {
+      await expect(client.pblApplicationStop(request)).rejects.toMatchObject(busy);
+    });
+    expect(pty.cancel).not.toHaveBeenCalled();
+    const retry = await client.pblApplicationStop(request);
+    expect(retry).toMatchObject({ duplicate: false, result: { state: 'stopped' } });
+    expect(pty.cancel).toHaveBeenCalledOnce();
+    expect((await client.getPblWorkspace({ id })).applicationRuntime?.runState).toBe('cancelled');
+    await expect(client.pblApplicationStop(request)).resolves.toMatchObject({ duplicate: true });
+    expect(pty.cancel).toHaveBeenCalledOnce();
+  });
+
+  it('checks the shared course before issuing and redeeming a frontend grant', async () => {
+    const { client, courseId, id, environmentId, revision, epoch, project } = await fixture(
+      false,
+      'author',
+    );
+    const original = project.application;
+    const files = project.files as Record<string, string>;
+    const prev = files['index.html'];
+    files['index.html'] = '<p>Sample</p>';
+    project.application = {
+      title: 'Demo',
+      description: 'Example',
+      argv: ['python', 'main.py'],
+      port: 8000,
+      healthPath: '/health',
+      frontendPath: 'index.html',
+    };
+    const access = sharedAccess(courseId);
+    onTestFinished(() => {
+      project.application = original;
+      if (prev === undefined) delete files['index.html'];
+      else files['index.html'] = prev;
+    });
+    const request = { id, idempotencyKey: randomUUID(), body: { environmentId, revision, epoch } };
+    await expect(client.pblApplicationFrontend(request)).rejects.toMatchObject({
+      status: 403,
+      code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+    });
+    access.worker = true;
+    const response = await client.pblApplicationFrontend(request);
+    expect(response.duplicate).toBe(false);
+    const url = new URL(response.result!.preview!.url);
+    const redeem = () => SandboxService.previewTarget(url.hash.slice(1), url.host, false, true);
+    await expect(redeem()).resolves.toMatchObject({ transport: 'document', html: '<p>Sample</p>' });
+    access.worker = false;
+    await expect(redeem()).rejects.toMatchObject({ status: 404 });
   });
 });

@@ -572,23 +572,25 @@ export class SandboxStore {
 
   async revokePreviews(
     row: SandboxRow,
-    stopEpoch?: number,
+    stop?: { epoch: number; terminalLocked: boolean },
     transaction = this.persistence.withTransaction,
   ) {
     return transaction(async (tx) => {
       await fenceOwnerWrite(tx, row.owner_id);
-      await this.assertWorkspaceEpoch(tx, row, stopEpoch);
+      await this.assertWorkspaceEpoch(tx, row, stop?.epoch);
       await tx.query(
         'UPDATE sandbox_environments SET preview_epoch=preview_epoch+1 WHERE owner_id=$1 AND id=$2',
         [row.owner_id, row.id],
       );
       // Take the targets before admission to the next epoch can resume. Provider
       // cancellation runs outside this transaction and never re-lists targets.
-      if (stopEpoch !== undefined) {
-        return {
-          commands: await this.listCommands(row, tx),
-          terminals: await this.listTerminals(row, tx),
-        };
+      if (stop) {
+        const terminals = await this.listTerminals(row, tx);
+        // A terminal may have appeared between discovery and the epoch lock.
+        // Refuse before committing the stop receipt or revoking previews.
+        if (!stop.terminalLocked && terminals.some((t) => t.state !== 'closed'))
+          throw sandboxConflict('The workspace gained a terminal. Retry Stop.', 'ENVIRONMENT_BUSY');
+        return { commands: await this.listCommands(row, tx), terminals };
       }
     });
   }
