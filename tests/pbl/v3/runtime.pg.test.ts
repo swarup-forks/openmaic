@@ -6587,6 +6587,74 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
     15_000,
   );
 
+  it('collects two finished tests on the next shared wake with one maintenance slot', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const ids: string[] = [];
+    const before = pool.options.max;
+    pool.options.max = 10; // Default pool: one maintenance slot, one interactive slot.
+    onTestFinished(() => {
+      pool.options.max = before;
+      return releasePreparationFixtures(ids);
+    });
+    await pool.query(
+      "UPDATE sandbox_environments SET maintenance_checked_at=clock_timestamp() WHERE state<>'destroyed'",
+    );
+    for (let i = 0; i < 2; i++) {
+      const { id } = await freshStudy();
+      ids.push(id);
+      await advanceTo(id, 4);
+      const row = await store.get(id, principal.ownerId);
+      await registerStudyCourse(row.stage_id);
+      await expect(
+        submitStudyAction(principal, id, {
+          type: 'evaluate',
+          id: randomUUID(),
+          revision: row.revision,
+        }),
+      ).resolves.toMatchObject({ result: { state: 'exited' } });
+    }
+    const wake = vi.fn();
+    const scan = createLearningLifecyclePass(maintainStudy, undefined, wake);
+    // An unrelated learner operation occupies the first pass. The next one
+    // should drain both results without waiting for the ordinary timer.
+    await store.exclusive(randomUUID(), () => scan(true));
+    expect(wake).toHaveBeenCalledOnce();
+    await scan(true);
+    for (const id of ids) {
+      const row = await store.get(id, principal.ownerId);
+      expect(row.evaluation).toBeNull();
+      expect(row.state.collected.greeting?.tests?.status).toBe('passed');
+    }
+    expect(wake).toHaveBeenCalledOnce();
+  });
+
+  it('archives a withdrawn idle workspace without grading its pending test on a fast pass', async () => {
+    const { submitStudyAction } = await import('@/lib/server/pbl-v3/study-service');
+    await ensureRuntimeCommandSchema(pool);
+    const { id } = await freshStudy();
+    onTestFinished(() => releasePreparationFixtures([id]));
+    await advanceTo(id, 4);
+    const row = await store.get(id, principal.ownerId);
+    await registerStudyCourse(row.stage_id);
+    await submitStudyAction(principal, id, {
+      type: 'evaluate',
+      id: randomUUID(),
+      revision: row.revision,
+    });
+    const submitted = await store.get(id, principal.ownerId);
+    await pool.query("UPDATE stage_meta SET owner_id='other-author' WHERE stage_id=$1", [
+      row.stage_id,
+    ]);
+    await ageStudy(id);
+    const service = await SandboxService.forOwner(principal);
+    await createLearningLifecyclePass()(true);
+    expect((await service.get(row.environment_id!)).state).toBe('destroyed');
+    expect(await service.checkpoint(row.environment_id!)).not.toBeNull();
+    const saved = await pool.query('SELECT state,revision FROM pbl_v3_studies WHERE id=$1', [id]);
+    expect(saved.rows[0]).toEqual({ state: submitted.state, revision: submitted.revision });
+  });
+
   it('recovers one expired report from its saved input without a sandbox or client', async () => {
     const row = await completedStudyWithoutSandbox();
     expect(row.environment_id).toBeNull();
@@ -11807,8 +11875,63 @@ describe.skipIf(!url)('PBL v3 teaching runtime with real PG', () => {
         grantWorkerAccess: () => {
           durable = true;
         },
+        revokeWorkerAccess: () => {
+          durable = false;
+        },
       };
     }
+
+    async function sharedReport() {
+      const { id } = await unpreparedStudy();
+      await pool.query(
+        "UPDATE pbl_v3_studies SET state=jsonb_set(state,'{status}','\"completed\"') WHERE id=$1",
+        [id],
+      );
+      mocked.reportAnalysis.mockReset().mockResolvedValue({ findings: [], omitted: false });
+      return { id, ...(await share(id)) };
+    }
+
+    it('requires worker access for new report analysis but not reads or replays', async () => {
+      const { requestLearningReport } = await import('@/lib/server/pbl-v3/report');
+      const { id, grantWorkerAccess, revokeWorkerAccess } = await sharedReport();
+      const key = randomUUID();
+      const submit = (requestId = key) =>
+        requestLearningReport(principal, id, requestId, new AbortController().signal);
+      const read = async () => (await learningReport(principal, id)).analysis?.status;
+      await expect(submit()).rejects.toMatchObject({
+        status: 403,
+        code: 'PBL_BACKGROUND_ACCESS_REQUIRED',
+      });
+      expect(await read()).toBe('not_generated');
+      expect(mocked.reportAnalysis).not.toHaveBeenCalled();
+      grantWorkerAccess();
+      expect((await submit()).receipt.duplicate).toBe(false);
+      await vi.waitFor(async () => expect(await read()).toBe('ready'));
+      revokeWorkerAccess();
+      expect(await read()).toBe('ready');
+      expect((await submit()).receipt.duplicate).toBe(true);
+      expect((await submit(randomUUID())).report?.analysis?.status).toBe('ready');
+      expect(mocked.reportAnalysis).toHaveBeenCalledOnce();
+    });
+
+    it.each([true, false])(
+      'rechecks the shared course before recovering a report (worker access retained %s)',
+      async (retained) => {
+        const { id, grantWorkerAccess, revokeWorkerAccess } = await sharedReport();
+        grantWorkerAccess();
+        await generateLearningReport(principal, id, new AbortController().signal, () => {});
+        if (!retained) revokeWorkerAccess();
+        await pool.query(
+          "UPDATE pbl_v3_reports SET updated_at=now()-interval '3 minutes' WHERE study_id=$1",
+          [id],
+        );
+        await recoverLearningReport();
+        expect(mocked.reportAnalysis).toHaveBeenCalledTimes(retained ? 1 : 0);
+        expect((await learningReport(principal, id)).analysis?.status).toBe(
+          retained ? 'ready' : 'failed',
+        );
+      },
+    );
 
     it('keeps the signed-in subscription and requires a worker grant before accepting an opening', async () => {
       const { id } = await unpreparedStudy(fourStageStudyProject(project));

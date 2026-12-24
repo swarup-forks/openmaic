@@ -3,7 +3,7 @@ import { createLogger } from '@/lib/logger';
 import { getServerPersistenceProvider } from '@/lib/persistence/server-provider';
 import { principalFromStoredOwner } from '@/lib/server/identity/stored-owner';
 import { applyStudyCommand, studyTransaction, type StudyAdmission } from './commands';
-import { authorizeStudy } from './study-access';
+import { authorizeStudy, authorizeStudyWorker } from './study-access';
 import {
   projectReportMilestones,
   projectReportOutcomes,
@@ -725,7 +725,12 @@ export async function generateLearningReport(
         schedule ? JSON.stringify(report) : null,
       ],
     );
-    return claim.rows.length > 0;
+    if (!claim.rows.length) return false;
+    // Only a new scheduled analysis needs a worker grant. A refusal rolls
+    // back both the claim and its command key before any model call.
+    if (schedule && current.project_author && current.project_author !== current.owner_id)
+      await authorizeStudyWorker(db, current.owner_id, current.stage_id);
+    return true;
   });
   if (!claimed) return learningReport(principal, id);
   const run = () =>

@@ -313,8 +313,10 @@ export async function maintainStudy(
     const environmentId =
       pendingEnvironmentId ?? row.environment_id ?? row.environment_recovery?.requestId;
     if (!environmentId) return;
-    if (executionsOnly && (withdrawn || !row.evaluation || row.environment_id !== environmentId))
-      return;
+    if (executionsOnly && (!row.evaluation || row.environment_id !== environmentId)) return;
+    // Claiming this environment also consumes its ordinary maintenance turn.
+    // A withdrawn course still needs lease renewal and idle cleanup, never grading.
+    const polling = executionsOnly && !withdrawn;
     const service = await SandboxService.forLearningMaintenance(id, ownerId, environmentId);
     return withLearningWorkspaceAccess(
       {
@@ -338,7 +340,7 @@ export async function maintainStudy(
           // A command observation does not need a provider inspection and
           // lease extension every second. Keep the ordinary renewal cadence.
           const recent =
-            executionsOnly &&
+            polling &&
             row.environment_checked_at &&
             (await store.now()).getTime() - row.environment_checked_at.getTime() <
               PBL_LIFECYCLE_INTERVAL_MS;
@@ -434,7 +436,11 @@ export async function maintainStudy(
                 overdueCommands++;
                 // Failure to acknowledge cancellation is still an unresolved writer, not a terminal result.
                 await service.cancelCommand(environmentId, command.id).catch(() => {});
-              } else if (command.id === row.evaluation?.id && observed.state !== 'unknown')
+              } else if (
+                !withdrawn &&
+                command.id === row.evaluation?.id &&
+                observed.state !== 'unknown'
+              )
                 executionPending = true;
             }
           }
@@ -619,13 +625,12 @@ export async function maintainStudy(
     .exclusive(id, maintain, 'maintenance')
     .catch(async (error: unknown) => {
       if (error instanceof SandboxError && error.reason === 'STUDY_BUSY' && currentEnvironmentId) {
-        // The admission transaction exposed the execution before dispatch
-        // released the study and environment locks. Try observing it on the
-        // next wake instead of competing with dispatch for the same lease.
+        // Dispatch can still hold the lock, or another study can be using the
+        // local slot. Keep the execution eligible for the next shared wake.
         if (
           initial.evaluation &&
           initial.environment_id === currentEnvironmentId &&
-          error.status === 409
+          (error.status === 409 || localMaintenanceAdmissionBusy(error))
         )
           return 'execution-pending' as const;
         try {
@@ -811,7 +816,13 @@ export function createLearningLifecyclePass(
   let pass = nextPass([]);
 
   async function claimDue(store: LearningStore, capacity: number, executionsOnly: boolean) {
-    const limit = Math.min(capacity, pass.remaining);
+    // A small pool may only admit one maintenance worker. Let that worker
+    // drain the next execution instead of claiming it just to hand it off.
+    const limit = Math.min(
+      capacity,
+      pass.remaining,
+      executionsOnly ? store.admissionLimit('maintenance') : capacity,
+    );
     // This also runs for claims waiting on claimTail. Work already submitted
     // to PostgreSQL can finish, so each stamped row is actually maintained.
     if (!limit || shutdown?.aborted) return [];
